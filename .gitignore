@@ -1,0 +1,8 @@
+venv/
+data/
+plantvillage_full/
+__pycache__/
+*.pyc
+.DS_Store
+outputs/models/*.pth
+outputs/*.pth

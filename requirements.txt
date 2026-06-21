@@ -1,0 +1,10 @@
+torch==2.12.1
+torchvision
+scikit-learn
+pandas
+numpy
+matplotlib
+seaborn
+pillow
+opencv-python-headless
+streamlit
