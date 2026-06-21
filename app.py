@@ -3,6 +3,7 @@ import json
 import cv2
 import numpy as np
 from PIL import Image
+from pathlib import Path
 
 import torch
 import torch.nn as nn
@@ -11,14 +12,19 @@ from torchvision import transforms, models
 import streamlit as st
 
 # ─────────────────────────────────────────────
-# CONFIG
+# PATHS — work both locally and on Streamlit Cloud
 # ─────────────────────────────────────────────
-PROJECT_ROOT  = os.path.join(os.path.expanduser("~"), "leaflens")
-OUTPUT_DIR    = os.path.join(PROJECT_ROOT, "outputs")
-MODEL_PATH    = os.path.join(OUTPUT_DIR, "models", "best_resnet18_finetuned.pth")
-NAMES_PATH    = os.path.join(OUTPUT_DIR, "class_names.txt")
-METRICS_PATH  = os.path.join(OUTPUT_DIR, "reports", "metrics.json")
-CM_PATH       = os.path.join(OUTPUT_DIR, "reports", "confusion_matrix.png")
+BASE_DIR     = Path(__file__).parent
+OUTPUT_DIR   = BASE_DIR / "outputs"
+MODEL_PATH   = OUTPUT_DIR / "best_resnet18_finetuned.pth"
+NAMES_PATH   = OUTPUT_DIR / "class_names.txt"
+METRICS_PATH = OUTPUT_DIR / "reports" / "metrics.json"
+CM_PATH      = OUTPUT_DIR / "reports" / "confusion_matrix.png"
+
+HF_MODEL_URL = (
+    "https://huggingface.co/Vishalshishodia/leaflens/resolve/main/"
+    "best_resnet18_finetuned.pth"
+)
 
 IMG_SIZE      = 224
 IMAGENET_MEAN = [0.485, 0.456, 0.406]
@@ -68,10 +74,26 @@ else:
     DEVICE = torch.device("cpu")
 
 # ─────────────────────────────────────────────
+# AUTO-DOWNLOAD MODEL FROM HUGGING FACE
+# ─────────────────────────────────────────────
+def ensure_model():
+    if MODEL_PATH.exists():
+        return
+    st.info("⬇️ Downloading model weights from Hugging Face (~45 MB)...")
+    MODEL_PATH.parent.mkdir(parents=True, exist_ok=True)
+    import urllib.request
+    with urllib.request.urlopen(HF_MODEL_URL) as response:
+        data = response.read()
+    with open(MODEL_PATH, "wb") as f:
+        f.write(data)
+    st.success("✅ Model downloaded.")
+
+# ─────────────────────────────────────────────
 # LOAD MODEL & CLASS NAMES (cached)
 # ─────────────────────────────────────────────
 @st.cache_resource
 def load_model_and_classes():
+    ensure_model()
     with open(NAMES_PATH) as f:
         class_names = [l.strip() for l in f if l.strip()]
     num_classes = len(class_names)
@@ -85,6 +107,18 @@ def load_model_and_classes():
     model = model.to(DEVICE)
     model.eval()
     return model, class_names
+
+@st.cache_resource
+def load_cpu_model(num_classes):
+    ensure_model()
+    m = models.resnet18(weights=None)
+    m.fc = nn.Sequential(nn.Dropout(0.3), nn.Linear(m.fc.in_features, num_classes))
+    m.load_state_dict(torch.load(MODEL_PATH, map_location="cpu"))
+    m.eval()
+    for mod in m.modules():
+        if isinstance(mod, nn.Dropout):
+            mod.p = 0.0
+    return m
 
 # ─────────────────────────────────────────────
 # TRANSFORMS
@@ -117,17 +151,6 @@ def predict(image: Image.Image, model, class_names):
 # ─────────────────────────────────────────────
 # GRAD-CAM (CPU, no hooks — MPS safe)
 # ─────────────────────────────────────────────
-@st.cache_resource
-def load_cpu_model(num_classes):
-    m = models.resnet18(weights=None)
-    m.fc = nn.Sequential(nn.Dropout(0.3), nn.Linear(m.fc.in_features, num_classes))
-    m.load_state_dict(torch.load(MODEL_PATH, map_location="cpu"))
-    m.eval()
-    for mod in m.modules():
-        if isinstance(mod, nn.Dropout):
-            mod.p = 0.0
-    return m
-
 def gradcam(model_cpu, img_tensor, target_class):
     img = img_tensor.unsqueeze(0).float().cpu()
     x = model_cpu.conv1(img)
@@ -184,12 +207,11 @@ with st.sidebar:
     st.divider()
     st.caption(f"Device: `{DEVICE}`")
 
-    # Show model metrics in sidebar
-    if os.path.exists(METRICS_PATH):
+    if METRICS_PATH.exists():
         with open(METRICS_PATH) as f:
             metrics = json.load(f)
         st.metric("Test Accuracy", f"{metrics['test_acc']*100:.1f}%")
-        st.metric("Test F1", f"{metrics['test_f1']*100:.1f}%")
+        st.metric("Test F1",       f"{metrics['test_f1']*100:.1f}%")
 
 # ─────────────────────────────────────────────
 # LOAD MODEL
@@ -222,7 +244,6 @@ if page == "🔍 Diagnose":
             st.subheader("Uploaded Image")
             st.image(image, use_container_width=True)
 
-        # Run inference
         with st.spinner("Analysing..."):
             results = predict(image, model, class_names)
 
@@ -242,13 +263,11 @@ if page == "🔍 Diagnose":
 
             st.metric("Confidence", f"{top_prob}%")
 
-            # Top-3 bar chart
             st.markdown("**Top-3 Predictions**")
             for r in results:
                 lbl = r["class"].split("___")[-1].replace("_", " ")
                 st.progress(int(r["prob"]), text=f"{lbl} — {r['prob']}%")
 
-            # Disease info card
             info_key = next((k for k in DISEASE_INFO if k.lower() in short.lower()), "healthy")
             info = DISEASE_INFO[info_key]
             with st.expander("📋 Disease Info", expanded=True):
@@ -256,7 +275,6 @@ if page == "🔍 Diagnose":
                 st.markdown(f"**Symptoms:** {info['symptoms']}")
                 st.markdown(f"**Treatment:** {info['treatment']}")
 
-        # Grad-CAM
         st.divider()
         st.subheader("🔥 Grad-CAM — What the model is looking at")
 
@@ -267,19 +285,17 @@ if page == "🔍 Diagnose":
             overlay    = make_overlay(image, cam)
 
         c1, c2, c3 = st.columns(3)
-        c1.image(image.resize((IMG_SIZE, IMG_SIZE)),         caption="Original",  use_container_width=True)
-        c2.image((cam * 255).astype(np.uint8),               caption="Heatmap",   use_container_width=True, clamp=True)
-        c3.image(overlay,                                     caption="Overlay",   use_container_width=True)
+        c1.image(image.resize((IMG_SIZE, IMG_SIZE)), caption="Original",  use_container_width=True)
+        c2.image((cam * 255).astype(np.uint8),       caption="Heatmap",   use_container_width=True, clamp=True)
+        c3.image(overlay,                             caption="Overlay",   use_container_width=True)
 
         st.caption("Red/yellow regions are the areas most influential for the prediction.")
 
     else:
         st.info("👆 Upload a leaf image to get started.")
-
-        # Show supported classes
         with st.expander("Supported classes"):
             for c in class_names:
-                plant = c.split("___")[0].replace("_", " ").replace(",", "")
+                plant   = c.split("___")[0].replace("_", " ").replace(",", "")
                 disease = c.split("___")[-1].replace("_", " ")
                 st.markdown(f"- **{plant}** → {disease}")
 
@@ -289,7 +305,7 @@ if page == "🔍 Diagnose":
 elif page == "📊 Model Metrics":
     st.title("📊 Model Performance")
 
-    if os.path.exists(METRICS_PATH):
+    if METRICS_PATH.exists():
         with open(METRICS_PATH) as f:
             metrics = json.load(f)
 
@@ -301,24 +317,24 @@ elif page == "📊 Model Metrics":
 
     st.divider()
 
-    if os.path.exists(CM_PATH):
+    if CM_PATH.exists():
         st.subheader("Confusion Matrix")
-        st.image(CM_PATH, use_container_width=True)
+        st.image(str(CM_PATH), use_container_width=True)
 
-    curves_path = os.path.join(OUTPUT_DIR, "reports", "training_curves.png")
-    if os.path.exists(curves_path):
+    curves_path = OUTPUT_DIR / "reports" / "training_curves.png"
+    if curves_path.exists():
         st.subheader("Training Curves")
-        st.image(curves_path, use_container_width=True)
+        st.image(str(curves_path), use_container_width=True)
 
-    preds_path = os.path.join(OUTPUT_DIR, "reports", "sample_predictions.png")
-    if os.path.exists(preds_path):
+    preds_path = OUTPUT_DIR / "reports" / "sample_predictions.png"
+    if preds_path.exists():
         st.subheader("Sample Predictions")
-        st.image(preds_path, use_container_width=True)
+        st.image(str(preds_path), use_container_width=True)
 
-    gradcam_path = os.path.join(OUTPUT_DIR, "reports", "gradcam_grid.png")
-    if os.path.exists(gradcam_path):
+    gradcam_path = OUTPUT_DIR / "reports" / "gradcam_grid.png"
+    if gradcam_path.exists():
         st.subheader("Grad-CAM Grid (from notebook)")
-        st.image(gradcam_path, use_container_width=True)
+        st.image(str(gradcam_path), use_container_width=True)
 
 # ─────────────────────────────────────────────
 # PAGE: ABOUT
